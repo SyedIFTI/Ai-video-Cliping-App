@@ -206,7 +206,7 @@ def split_video(self, video_url: str, durationStart:int, durationEnd:int, frameS
                 print(clip["clip_start"],clip["clip_end"])
                 safe_title = safe_file_title(f"{index}_{clip['title']}")
                 raw_file=  os.path.join(output_folder,f"{safe_title}_raw.mp4")
-
+                output_file = os.path.join(output_folder, f"{safe_title}.mp4")
                 with timer_ctx(f"FFmpeg clip creation: {safe_title}"):
                     command = [
                         'ffmpeg', '-y',
@@ -219,16 +219,14 @@ def split_video(self, video_url: str, durationStart:int, durationEnd:int, frameS
                         raw_file
                     ]
                     subprocess.run(command, check=True, capture_output=True, text=True)
-                with timer_ctx(f"Face tracking: {safe_title}"):
-                    face_positions = get_face_track(raw_file)
+                # with timer_ctx(f"Face tracking: {safe_title}"):
+                #     face_positions = get_face_track(raw_file)
 
-                with timer_ctx(f"Face smoothing: {safe_title}"):
-                    smoothed = smooth(face_positions, window=15)
-
-                output_file = os.path.join(output_folder, f"{safe_title}.mp4")
-                with timer_ctx(f"Smart crop: {safe_title}"):
-                    smart_crop_clip(raw_file, smoothed, output_file, target_ratio=frameSize)
-
+                # with timer_ctx(f"Face smoothing: {safe_title}"):
+                #     smoothed = smooth(face_positions, window=15)
+                
+                with timer_ctx(f"Smart crop + motion tracking: {safe_title}"):
+                    smart_crop_clip(raw_file,output_file,video_file=download_video, target_ratio=frameSize)
                 with timer_ctx(f"Cloudinary upload: {safe_title}"):
                     clip_url = upload_video_to_cloudinary(output_file,clip['title'])
 

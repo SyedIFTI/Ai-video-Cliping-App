@@ -11,15 +11,20 @@ import mediapipe as mp
 import numpy as np
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
-import cv2
-
-import urllib.request
 import os
+from ultralytics import YOLO
+from celery.signals import worker_process_init
 
 _model = None
 
 
+yolo_model = None
 
+@worker_process_init.connect
+def load_model(**kwargs):
+    global yolo_model
+    print("Worker starting — loading YOLO model once")
+    yolo_model = YOLO("yolo11n.pt")
 
 def sanitize_public_id(title: str) -> str:
    sanitized = re.sub(r"[^A-Za-z0-9_-]+", "_", title).strip("_")
@@ -47,6 +52,15 @@ def get_model():
     if _model is None:
         _model = WhisperModel("base", device="cpu", compute_type="int8")
     return _model
+
+def parse_aspect_ratio(frame_size: str) -> tuple[int, int]:
+    # frame_size format: "9:16", "1:1", "4:5", "16:9"
+    try:
+        w_ratio, h_ratio = map(int, frame_size.split(":"))
+        return w_ratio, h_ratio
+    except Exception:
+        return 9, 16
+
 
 def get_duration(path: str) -> float:
     cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -80,7 +94,6 @@ def video_to_audio_chunks(video_path: str,job_dir, chunk_length: int = 600):
         if os.path.exists(os.path.join(audio_chunks_folder, f"chunk_{i:03d}.wav"))
     ]
 
-
 def transcribe_chunk(model, chunk_path: str, offset: float):
     segments, info = model.transcribe(
         chunk_path, beam_size=5,
@@ -90,7 +103,6 @@ def transcribe_chunk(model, chunk_path: str, offset: float):
     return [{"start": round(s.start + offset, 2),
              "end": round(s.end + offset, 2),
              "text": s.text.strip()} for s in segments]
-
 
 #stage 1
 def download_video_from_url(video_url: str, download_folder: str):
@@ -388,78 +400,156 @@ def smooth(positions: list, window: int = 15) -> list:
 #stage6
 def smart_crop_clip(
     input_path: str,
-    face_positions: list,
     output_path: str,
-    target_ratio: str = "9:16"
+    video_file,
+    frame_size: str
 ):
-    print("Smart Cropping Start.....")
+    print(input_path, output_path, video_file, frame_size)
 
-    # ── get video dimensions ─────────────────────────────────────
-    cap   = cv2.VideoCapture(input_path)
-    vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps   = cap.get(cv2.CAP_PROP_FPS)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    # ---------- CONFIGURATION ----------
+    SMOOTHNESS = 0.05
+    MOTION_THRESHOLD = 0.002
+    w_ratio, h_ratio = parse_aspect_ratio(frame_size)
+
+    BASE_HEIGHT = 1920
+    TARGET_H = BASE_HEIGHT
+    TARGET_W = int(BASE_HEIGHT * w_ratio / h_ratio)
+    print(TARGET_H)
+    print(TARGET_W)
+
+    # Create a temporary file for the cropped video (no audio)
+    temp_dir = os.path.dirname(output_path) or "."
+    temp_cropped = os.path.join(temp_dir, "temp_cropped_no_audio.mp4")
+
+    # ---------- LOAD YOLO ----------
+    model =yolo_model
+
+    # ---------- OPEN VIDEO ----------
+    cap = cv2.VideoCapture(video_file)
+    fps = int(cap.get(cv2.CAP_PROP_FPS))
+    orig_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    orig_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+
+    # Writer for cropped video (no audio) — writes to temp_cropped, NOT input_path
+    out = cv2.VideoWriter(
+        temp_cropped,
+        cv2.VideoWriter_fourcc(*'mp4v'),
+        fps, (TARGET_W, TARGET_H)
+    )
+
+    prev_gray = None
+    smooth_crop_x = None
+    frame_count = 0
+    results = None
+    target_cx = None
+
+    while cap.isOpened():
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        frame_count += 1
+        if frame_count % 10 == 0:
+            print(f"   Processing frame {frame_count}...")
+
+        if frame_count % 3 == 0:
+            results = model.track(frame, persist=True, verbose=False)
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = cv2.GaussianBlur(gray, (5, 5), 0)
+
+        h, w = frame.shape[:2]
+        crop_w = int(h * w_ratio / h_ratio)
+        crop_w = min(crop_w, w)
+        target_cx = None
+
+        if results and results[0].boxes is not None:
+            boxes = results[0].boxes
+            xyxy = boxes.xyxy.cpu().numpy()
+            classes = boxes.cls.cpu().numpy().astype(int)
+            confs = boxes.conf.cpu().numpy()
+
+            boxes_data = []
+            for i in range(len(xyxy)):
+                x1, y1, x2, y2 = xyxy[i].astype(int)
+                cls = classes[i]
+                motion_score = 0
+                if prev_gray is not None:
+                    roi_prev = prev_gray[y1:y2, x1:x2]
+                    roi_curr = gray[y1:y2, x1:x2]
+                    if roi_prev.shape == roi_curr.shape and roi_prev.size > 0:
+                        diff = cv2.absdiff(roi_prev, roi_curr)
+                        _, thresh = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
+                        motion_score = np.sum(thresh) / (255 * roi_curr.shape[0] * roi_curr.shape[1] + 1e-5)
+
+                boxes_data.append({
+                    "box": (x1, y1, x2, y2),
+                    "motion": motion_score,
+                    "conf": confs[i],
+                    "cls": cls,
+                    "area": (x2 - x1) * (y2 - y1)
+                })
+
+            persons = [b for b in boxes_data if b["cls"] == 0]
+            if persons:
+                persons.sort(key=lambda b: b["motion"], reverse=True)
+                best = persons[0]
+                if best["motion"] < MOTION_THRESHOLD:
+                    persons.sort(key=lambda b: b["area"], reverse=True)
+                    best = persons[0]
+                x1, y1, x2, y2 = best["box"]
+                target_cx = int((x1 + x2) / 2)
+
+            if target_cx is None and boxes_data:
+                boxes_data.sort(key=lambda b: b["area"], reverse=True)
+                main_obj = boxes_data[0]
+                x1, y1, x2, y2 = main_obj["box"]
+                target_cx = int((x1 + x2) / 2)
+
+        if target_cx is None:
+            target_cx = w // 2
+
+        half_crop = crop_w // 2
+        target_cx = max(half_crop, min(target_cx, w - half_crop))
+
+        if smooth_crop_x is None:
+            smooth_crop_x = target_cx
+
+        smooth_crop_x = smooth_crop_x * (1 - SMOOTHNESS) + target_cx * SMOOTHNESS
+        crop_x = int(smooth_crop_x - half_crop)
+        crop_x = max(0, min(crop_x, w - crop_w))
+
+        cropped_frame = frame[:, crop_x:crop_x + crop_w]   # plain frame, no boxes burned in
+        final_frame = cv2.resize(cropped_frame, (TARGET_W, TARGET_H))
+        out.write(final_frame)
+
+        prev_gray = gray.copy()
+
     cap.release()
+    out.release()
+    cv2.destroyAllWindows()
+    print("✅ Video cropping complete.")
 
-    print(f"[SmartCrop] Video: {vid_w}x{vid_h} @ {fps}fps | {total_frames} frames")
+    # ---------- MERGE ORIGINAL AUDIO ----------
+    print("🔊 Merging original audio with the cropped video...")
+    try:
+        cmd = [
+            'ffmpeg', '-y',
+            '-i', temp_cropped,      # cropped video (no audio)
+            '-i', video_file,        # original video (source of audio)
+            '-c:v', 'copy',
+            '-c:a', 'aac',
+            '-map', '0:v:0',
+            '-map', '1:a:0',
+            '-shortest',
+            output_path
+        ]
+        subprocess.run(cmd, capture_output=True, check=True)
 
-    # ── crop dimensions ──────────────────────────────────────────
-    if target_ratio == "9:16":
-        crop_w = int(vid_h * 9 / 16)
-        crop_h = vid_h
-    elif target_ratio == "1:1":
-        crop_w = vid_h
-        crop_h = vid_h
-    elif target_ratio=="16:9":
-        crop_w = int(vid_h * 16 / 9)
-        crop_h = vid_h
-    elif target_ratio=="4:3":
-        crop_w = int(vid_h * 4 / 3)
-        crop_h = vid_h
+        if os.path.exists(temp_cropped):
+            os.remove(temp_cropped)
+        print(f"🎬 Done! Final video saved as: {output_path}")
 
-    if crop_w % 2 != 0:
-        crop_w -= 1
-
-    # ── build per-frame crop_x expression for ffmpeg ─────────────
-    if face_positions and len(face_positions) >= total_frames * 0.5:
-        # enough tracking data — use per-frame positions
-        avg_x = sum(face_positions) / len(face_positions)
-        use_perframe = True
-    else:
-        # not enough data — fall back to average
-        avg_x = 0.5
-        use_perframe = False
-
-    avg_x        = sum(face_positions) / len(face_positions) if face_positions else 0.5
-    face_pixel_x = int(avg_x * vid_w)
-    crop_x       = max(0, min(face_pixel_x - crop_w // 2, vid_w - crop_w))
-
-    print(f"[SmartCrop] Face at {avg_x:.2f} → crop x={crop_x}, w={crop_w}")
-
-    # ── ffmpeg command ───────────────────────────────────────────
-    command = [
-        'ffmpeg', '-y',
-        '-i', input_path,
-        '-vf', f'crop={crop_w}:{crop_h}:{crop_x}:0',
-        '-c:v', 'libx264',
-        '-preset', 'fast',
-        '-crf', '28',
-        '-c:a', 'aac',
-        '-b:a', '128k',
-        output_path
-    ]
-
-    result = subprocess.run(command, capture_output=True, text=True)
-
-    # only print stderr if something went wrong — not the whole ffmpeg wall
-    if result.returncode != 0:
-        print(f"[SmartCrop] ffmpeg error:\n{result.stderr}")
-        raise RuntimeError("ffmpeg crop failed")
-
-    print(f"[SmartCrop] Saved → {os.path.basename(output_path)}")
-
-
-
-    # def get_face_track(clip_path: str) -> list:
-
+    except subprocess.CalledProcessError as e:
+        print(f"❌ FFmpeg failed: {e.stderr.decode()}")
+        return temp_cropped
